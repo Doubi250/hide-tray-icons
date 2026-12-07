@@ -1,0 +1,29 @@
+name: Build CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build HideTrayIcons.exe
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build.ps1
+
+      - name: Verify version output
+        shell: pwsh
+        run: |
+          $ver = (& .\HideTrayIcons.exe --version | Out-String).Trim()
+          Write-Host "Version output: $ver"
+          if ($ver -notmatch '1\.0\.0') {
+            throw "Unexpected version output: $ver"
+          }

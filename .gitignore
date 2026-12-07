@@ -1,0 +1,10 @@
+HideTrayIcons.exe
+targets.txt
+hide-tray.log
+dist/
+*.zip
+*.sha256
+*.pdb
+*.user
+Thumbs.db
+.DS_Store

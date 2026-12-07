@@ -1,0 +1,12 @@
+# 每行一个要自动隐藏托盘图标的进程名（不含 .exe，不区分大小写）
+# One process name per line (without .exe, case-insensitive)
+#
+# 支持末尾通配符 *，例如 SomeApp* 匹配所有以 SomeApp 开头的进程
+# Supports trailing wildcard *, e.g. SomeApp* matches processes starting with SomeApp
+#
+# 保存后约 5 秒内自动生效；也可直接通过 Ctrl+中键点击“显示隐藏的图标”在图形界面中勾选管理
+# Auto-reloads within ~5s after saving; or Ctrl+Middle-Click the tray chevron to manage in GUI
+
+# WeChat
+# Discord
+# SomeApp*
