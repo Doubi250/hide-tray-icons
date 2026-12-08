@@ -35,7 +35,7 @@ A lightweight, single-file, zero-dependency Windows utility to hide third-party 
 | **Ctrl + Middle-Click `^` chevron** | Open / focus the Settings window |
 | **Double-click `HideTrayIcons.exe`** | If already running in background, opens the Settings window |
 
-> Note: The low-level mouse hook only intercepts middle-clicks inside the tray chevron button bounds; middle-clicks anywhere else work normally.
+> Note: The low-level mouse hook only intercepts middle-clicks inside the tray chevron button bounds; middle-clicks anywhere else work normally. If you also run an AutoHotkey script or similar tool that globally remaps `MButton`, exclude taskbar windows (`Shell_TrayWnd`, `Shell_SecondaryTrayWnd`, `NotifyIconOverflowWindow`) from that hotkey so it does not swallow unmodified middle-clicks over the taskbar.
 
 ## Configuration (`targets.txt`)
 

@@ -24,6 +24,6 @@ jobs:
         run: |
           $ver = (& .\HideTrayIcons.exe --version | Out-String).Trim()
           Write-Host "Version output: $ver"
-          if ($ver -notmatch '1\.0\.0') {
+          if ($ver -notmatch 'HideTrayIcons \d+\.\d+\.\d+') {
             throw "Unexpected version output: $ver"
           }

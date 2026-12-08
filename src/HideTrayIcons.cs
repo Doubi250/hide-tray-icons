@@ -50,6 +50,17 @@ namespace HideTrayIcons
     }
 
     [StructLayout(LayoutKind.Sequential)]
+    public struct MSG
+    {
+        public IntPtr hwnd;
+        public uint message;
+        public IntPtr wParam;
+        public IntPtr lParam;
+        public uint time;
+        public POINT pt;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     public struct MOUSEINPUT
     {
         public int dx;
@@ -132,6 +143,7 @@ namespace HideTrayIcons
         public const uint NIS_HIDDEN = 0x00000001;
 
         public const int WH_MOUSE_LL = 14;
+        public const uint WM_QUIT = 0x0012;
         public const uint WM_LBUTTONDOWN = 0x0201;
         public const uint WM_LBUTTONUP = 0x0202;
         public const uint WM_MBUTTONDOWN = 0x0207;
@@ -142,7 +154,11 @@ namespace HideTrayIcons
         public const int WM_APP_TOGGLE_REVEAL = 0x8001;
         public const int WM_APP_OPEN_SETTINGS = 0x8002;
         public const int WM_APP_EXIT_DAEMON = 0x8003;
+        public const int WM_APP_PRE_REVEAL = 0x8004;
+        public const int WM_APP_REVEAL_DONE = 0x8005;
+        public const uint WM_APP_REHOOK = 0x8010;
 
+        public const uint PM_NOREMOVE = 0x0000;
         public const uint SMTO_ABORTIFHUNG = 0x0002;
         public const uint INPUT_MOUSE = 0;
         public const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
@@ -218,6 +234,21 @@ namespace HideTrayIcons
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
 
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool PostThreadMessage(uint idThread, uint Msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        public static extern int GetMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
+
+        [DllImport("user32.dll")]
+        public static extern bool PeekMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax, uint wRemoveMsg);
+
+        [DllImport("user32.dll")]
+        public static extern bool TranslateMessage(ref MSG lpMsg);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr DispatchMessage(ref MSG lpMsg);
+
         [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         public static extern IntPtr SetWindowsHookEx(int idHook, LowLevelMouseProc lpfn, IntPtr hMod, uint dwThreadId);
 
@@ -263,13 +294,22 @@ namespace HideTrayIcons
 
     internal class HostMessageWindow : NativeWindow
     {
+        private readonly Action _onPreReveal;
         private readonly Action _onToggleReveal;
+        private readonly Action<IntPtr, IntPtr> _onRevealDone;
         private readonly Action _onOpenSettings;
         private readonly Action _onExitDaemon;
 
-        public HostMessageWindow(Action onToggleReveal, Action onOpenSettings, Action onExitDaemon)
+        public HostMessageWindow(
+            Action onPreReveal,
+            Action onToggleReveal,
+            Action<IntPtr, IntPtr> onRevealDone,
+            Action onOpenSettings,
+            Action onExitDaemon)
         {
+            _onPreReveal = onPreReveal;
             _onToggleReveal = onToggleReveal;
+            _onRevealDone = onRevealDone;
             _onOpenSettings = onOpenSettings;
             _onExitDaemon = onExitDaemon;
 
@@ -281,9 +321,19 @@ namespace HideTrayIcons
 
         protected override void WndProc(ref Message m)
         {
+            if (m.Msg == NativeMethods.WM_APP_PRE_REVEAL)
+            {
+                if (_onPreReveal != null) _onPreReveal();
+                return;
+            }
             if (m.Msg == NativeMethods.WM_APP_TOGGLE_REVEAL)
             {
                 if (_onToggleReveal != null) _onToggleReveal();
+                return;
+            }
+            if (m.Msg == NativeMethods.WM_APP_REVEAL_DONE)
+            {
+                if (_onRevealDone != null) _onRevealDone(m.WParam, m.LParam);
                 return;
             }
             if (m.Msg == NativeMethods.WM_APP_OPEN_SETTINGS)
@@ -719,25 +769,36 @@ namespace HideTrayIcons
         private static readonly string TargetsPath = Path.Combine(BaseDir, "targets.txt");
         private static readonly string LogPath = Path.Combine(BaseDir, "hide-tray.log");
         private static readonly object LogLock = new object();
+        private static readonly object ConfigLock = new object();
 
         private static DateTime _lastTargetsWriteUtc = DateTime.MinValue;
         private static List<string> _cachedPatterns = new List<string>();
 
         private static NativeMethods.LowLevelMouseProc _mouseProc;
         private static IntPtr _mouseHook = IntPtr.Zero;
-        private static IntPtr _hChevron = IntPtr.Zero;
+        private static volatile IntPtr _hChevron = IntPtr.Zero;
         private static bool _suppressNextMButtonUp = false;
+        private static volatile bool _pendingRevealOnUp = false;
+        private static volatile uint _hookThreadId = 0;
+        private static volatile int _lastHookAliveTick = 0;
+        private static int _hookInstallErr = 0;
 
         private static ApplicationContext _appContext;
         private static HostMessageWindow _hostWindow;
         private static SettingsForm _settingsForm;
         private static System.Windows.Forms.Timer _scanTimer;
         private static System.Windows.Forms.Timer _revealWatchTimer;
+        private static System.Windows.Forms.Timer _preRevealFallbackTimer;
 
         private static bool _tempRevealActive = false;
         private static bool _overflowWasVisible = false;
         private static int _overflowClosedTick = 0;
         private static int _revealStartedTick = 0;
+        private static int _lastToggleTick = 0;
+        private static int _revealBusy = 0;
+        private static int _preRestoreBusy = 0;
+        private static POINT _prevCursor;
+        private static bool _hasPrevCursor = false;
 
         [STAThread]
         private static int Main(string[] args)
@@ -947,7 +1008,10 @@ namespace HideTrayIcons
             EventWaitHandle revealEvent = null;
             EventWaitHandle settingsEvent = null;
             ManualResetEvent watcherQuit = null;
+            ManualResetEvent hookReadyEvent = null;
             Thread watcherThread = null;
+            Thread hookThread = null;
+            bool powerSubscribed = false;
 
             try
             {
@@ -958,10 +1022,13 @@ namespace HideTrayIcons
                 settingsEvent = new EventWaitHandle(false, EventResetMode.ManualReset, OpenSettingsEventName);
                 settingsEvent.Reset();
                 watcherQuit = new ManualResetEvent(false);
+                hookReadyEvent = new ManualResetEvent(false);
 
                 _appContext = new ApplicationContext();
                 _hostWindow = new HostMessageWindow(
+                    HandlePreReveal,
                     HandleToggleReveal,
+                    HandleRevealDone,
                     HandleOpenSettings,
                     HandleExitDaemon);
 
@@ -970,15 +1037,18 @@ namespace HideTrayIcons
                 WriteLog(string.Format("Daemon started (interval={0}s, targets={1})", intervalSec, FormatPatterns(_cachedPatterns)));
 
                 _mouseProc = LowLevelMouseCallback;
-                _mouseHook = NativeMethods.SetWindowsHookEx(
-                    NativeMethods.WH_MOUSE_LL,
-                    _mouseProc,
-                    NativeMethods.GetModuleHandle(null),
-                    0);
+                _lastHookAliveTick = Environment.TickCount;
+                _hookInstallErr = 0;
+                _hookThreadId = 0;
+
+                hookThread = new Thread(delegate() { RunMouseHookThread(hookReadyEvent); });
+                hookThread.IsBackground = true;
+                hookThread.Start();
+                hookReadyEvent.WaitOne(3000);
 
                 if (_mouseHook == IntPtr.Zero)
                 {
-                    WriteLog("Mouse hook failed: err=" + Marshal.GetLastWin32Error());
+                    WriteLog("Mouse hook failed: err=" + _hookInstallErr);
                 }
                 else
                 {
@@ -988,7 +1058,7 @@ namespace HideTrayIcons
                     {
                         rectStr = string.Format("({0},{1})-({2},{3})", rc.Left, rc.Top, rc.Right, rc.Bottom);
                     }
-                    WriteLog(string.Format("Mouse hook installed (chevron=0x{0:X}, rect={1})", _hChevron.ToInt64(), rectStr));
+                    WriteLog(string.Format("Mouse hook installed (chevron=0x{0:X}, rect={1}, hookTid={2})", _hChevron.ToInt64(), rectStr, _hookThreadId));
                 }
 
                 try
@@ -1008,6 +1078,13 @@ namespace HideTrayIcons
                 _revealWatchTimer = new System.Windows.Forms.Timer();
                 _revealWatchTimer.Interval = RevealWatchIntervalMs;
                 _revealWatchTimer.Tick += delegate { OnRevealWatchTimer(); };
+
+                _preRevealFallbackTimer = new System.Windows.Forms.Timer();
+                _preRevealFallbackTimer.Interval = 300;
+                _preRevealFallbackTimer.Tick += delegate { OnPreRevealFallbackTimer(); };
+
+                SystemEvents.PowerModeChanged += OnPowerModeChanged;
+                powerSubscribed = true;
 
                 IntPtr hostHwnd = _hostWindow.Handle;
                 watcherThread = new Thread(delegate()
@@ -1051,6 +1128,16 @@ namespace HideTrayIcons
             }
             finally
             {
+                if (powerSubscribed)
+                {
+                    SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+                }
+                if (_preRevealFallbackTimer != null)
+                {
+                    _preRevealFallbackTimer.Stop();
+                    _preRevealFallbackTimer.Dispose();
+                    _preRevealFallbackTimer = null;
+                }
                 if (_revealWatchTimer != null)
                 {
                     _revealWatchTimer.Stop();
@@ -1068,6 +1155,15 @@ namespace HideTrayIcons
                     _settingsForm.Close();
                     _settingsForm.Dispose();
                     _settingsForm = null;
+                }
+                if (_hookThreadId != 0)
+                {
+                    NativeMethods.PostThreadMessage(_hookThreadId, NativeMethods.WM_QUIT, IntPtr.Zero, IntPtr.Zero);
+                    if (hookThread != null && hookThread.IsAlive)
+                    {
+                        hookThread.Join(1500);
+                    }
+                    _hookThreadId = 0;
                 }
                 if (_mouseHook != IntPtr.Zero)
                 {
@@ -1088,14 +1184,97 @@ namespace HideTrayIcons
                     _hostWindow.DestroyHandle();
                     _hostWindow = null;
                 }
+                if (hookReadyEvent != null) hookReadyEvent.Close();
                 if (stopEvent != null) stopEvent.Close();
                 if (revealEvent != null) revealEvent.Close();
                 if (settingsEvent != null) settingsEvent.Close();
             }
         }
 
+        private static void RunMouseHookThread(ManualResetEvent readyEvent)
+        {
+            IntPtr hDesk = IntPtr.Zero;
+            try
+            {
+                string deskName = GetCurrentDesktopName();
+                if (!deskName.Equals("Default", StringComparison.OrdinalIgnoreCase))
+                {
+                    hDesk = NativeMethods.OpenDesktop(
+                        "Default",
+                        0,
+                        false,
+                        NativeMethods.DESKTOP_READOBJECTS | NativeMethods.DESKTOP_ENUMERATE | NativeMethods.DESKTOP_CREATEWINDOW);
+                    if (hDesk != IntPtr.Zero)
+                    {
+                        NativeMethods.SetThreadDesktop(hDesk);
+                    }
+                }
+
+                _hookThreadId = NativeMethods.GetCurrentThreadId();
+                MSG dummy;
+                NativeMethods.PeekMessage(out dummy, IntPtr.Zero, 0, 0, NativeMethods.PM_NOREMOVE);
+
+                _mouseHook = NativeMethods.SetWindowsHookEx(
+                    NativeMethods.WH_MOUSE_LL,
+                    _mouseProc,
+                    NativeMethods.GetModuleHandle(null),
+                    0);
+                if (_mouseHook == IntPtr.Zero)
+                {
+                    _hookInstallErr = Marshal.GetLastWin32Error();
+                }
+                _lastHookAliveTick = Environment.TickCount;
+                readyEvent.Set();
+
+                MSG msg;
+                while (NativeMethods.GetMessage(out msg, IntPtr.Zero, 0, 0) > 0)
+                {
+                    if (msg.hwnd == IntPtr.Zero && msg.message == NativeMethods.WM_APP_REHOOK)
+                    {
+                        if (_mouseHook != IntPtr.Zero)
+                        {
+                            NativeMethods.UnhookWindowsHookEx(_mouseHook);
+                            _mouseHook = IntPtr.Zero;
+                        }
+                        _mouseHook = NativeMethods.SetWindowsHookEx(
+                            NativeMethods.WH_MOUSE_LL,
+                            _mouseProc,
+                            NativeMethods.GetModuleHandle(null),
+                            0);
+                        if (_mouseHook == IntPtr.Zero)
+                        {
+                            _hookInstallErr = Marshal.GetLastWin32Error();
+                        }
+                        _lastHookAliveTick = Environment.TickCount;
+                    }
+                    else
+                    {
+                        NativeMethods.TranslateMessage(ref msg);
+                        NativeMethods.DispatchMessage(ref msg);
+                    }
+                }
+            }
+            catch
+            {
+            }
+            finally
+            {
+                if (_mouseHook != IntPtr.Zero)
+                {
+                    NativeMethods.UnhookWindowsHookEx(_mouseHook);
+                    _mouseHook = IntPtr.Zero;
+                }
+                if (hDesk != IntPtr.Zero)
+                {
+                    NativeMethods.CloseDesktop(hDesk);
+                }
+            }
+        }
+
         private static IntPtr LowLevelMouseCallback(int nCode, IntPtr wParam, IntPtr lParam)
         {
+            _lastHookAliveTick = Environment.TickCount;
+
             if (nCode >= 0)
             {
                 uint msg = (uint)wParam.ToInt64();
@@ -1111,12 +1290,18 @@ namespace HideTrayIcons
                         if (NativeMethods.GetWindowRect(hChev, out rc) &&
                             x >= rc.Left && x < rc.Right && y >= rc.Top && y < rc.Bottom)
                         {
-                            _suppressNextMButtonUp = true;
                             bool ctrlDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_CONTROL) & 0x8000) != 0;
-                            int appMsg = ctrlDown
-                                ? NativeMethods.WM_APP_OPEN_SETTINGS
-                                : NativeMethods.WM_APP_TOGGLE_REVEAL;
-                            NativeMethods.PostMessage(host.Handle, (uint)appMsg, IntPtr.Zero, IntPtr.Zero);
+                            _suppressNextMButtonUp = true;
+                            if (ctrlDown)
+                            {
+                                _pendingRevealOnUp = false;
+                                NativeMethods.PostMessage(host.Handle, NativeMethods.WM_APP_OPEN_SETTINGS, IntPtr.Zero, IntPtr.Zero);
+                            }
+                            else
+                            {
+                                _pendingRevealOnUp = true;
+                                NativeMethods.PostMessage(host.Handle, NativeMethods.WM_APP_PRE_REVEAL, IntPtr.Zero, IntPtr.Zero);
+                            }
                             return (IntPtr)1;
                         }
                     }
@@ -1126,11 +1311,44 @@ namespace HideTrayIcons
                     if (_suppressNextMButtonUp)
                     {
                         _suppressNextMButtonUp = false;
+                        if (_pendingRevealOnUp)
+                        {
+                            _pendingRevealOnUp = false;
+                            HostMessageWindow host = _hostWindow;
+                            if (host != null)
+                            {
+                                NativeMethods.PostMessage(host.Handle, NativeMethods.WM_APP_TOGGLE_REVEAL, IntPtr.Zero, IntPtr.Zero);
+                            }
+                        }
                         return (IntPtr)1;
                     }
                 }
             }
             return NativeMethods.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+        }
+
+        private static void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
+        {
+            if (e.Mode == PowerModes.Resume)
+            {
+                WriteLog("Power resume: refreshing chevron and mouse hook.");
+                try
+                {
+                    RunOnDefaultDesktop(delegate
+                    {
+                        RefreshChevronHandle();
+                        return true;
+                    });
+                }
+                catch
+                {
+                }
+                uint tid = _hookThreadId;
+                if (tid != 0)
+                {
+                    NativeMethods.PostThreadMessage(tid, NativeMethods.WM_APP_REHOOK, IntPtr.Zero, IntPtr.Zero);
+                }
+            }
         }
 
         private static void OnScanTimer()
@@ -1140,7 +1358,27 @@ namespace HideTrayIcons
                 RefreshChevronHandle();
             }
 
-            if (!_tempRevealActive)
+            POINT pt;
+            if (NativeMethods.GetCursorPos(out pt))
+            {
+                if (_hasPrevCursor && (pt.X != _prevCursor.X || pt.Y != _prevCursor.Y))
+                {
+                    int alive = _lastHookAliveTick;
+                    if (alive != 0 && unchecked((uint)(Environment.TickCount - alive)) > 10000)
+                    {
+                        uint tid = _hookThreadId;
+                        if (tid != 0)
+                        {
+                            WriteLog("Mouse hook watchdog triggered rehook.");
+                            NativeMethods.PostThreadMessage(tid, NativeMethods.WM_APP_REHOOK, IntPtr.Zero, IntPtr.Zero);
+                        }
+                    }
+                }
+                _prevCursor = pt;
+                _hasPrevCursor = true;
+            }
+
+            if (!_tempRevealActive && _revealBusy == 0)
             {
                 try
                 {
@@ -1160,10 +1398,13 @@ namespace HideTrayIcons
                 if (_revealWatchTimer != null) _revealWatchTimer.Stop();
                 return;
             }
+            if (_revealBusy != 0)
+            {
+                return;
+            }
 
             int now = Environment.TickCount;
-            IntPtr hOver = NativeMethods.FindWindow("NotifyIconOverflowWindow", null);
-            bool visible = (hOver != IntPtr.Zero && NativeMethods.IsWindowVisible(hOver));
+            bool visible = IsOverflowVisible();
 
             if (visible)
             {
@@ -1211,44 +1452,233 @@ namespace HideTrayIcons
             WriteLog("Temp reveal OFF (" + reason + ")");
         }
 
+        private static void HandlePreReveal()
+        {
+            if (!_tempRevealActive && !IsOverflowVisible() && _revealBusy == 0)
+            {
+                if (Interlocked.CompareExchange(ref _preRestoreBusy, 1, 0) == 0)
+                {
+                    ThreadPool.QueueUserWorkItem(delegate
+                    {
+                        try
+                        {
+                            RunOnDefaultDesktop(delegate
+                            {
+                                int unused;
+                                RestoreIconsInternal(null, out unused);
+                                return true;
+                            });
+                        }
+                        catch (Exception ex)
+                        {
+                            WriteLog("Pre-reveal restore error: " + ex.Message);
+                        }
+                        finally
+                        {
+                            Interlocked.Exchange(ref _preRestoreBusy, 0);
+                        }
+                    });
+                }
+            }
+
+            if (_preRevealFallbackTimer != null)
+            {
+                _preRevealFallbackTimer.Stop();
+                _preRevealFallbackTimer.Start();
+            }
+        }
+
+        private static void OnPreRevealFallbackTimer()
+        {
+            if (_preRevealFallbackTimer != null)
+            {
+                _preRevealFallbackTimer.Stop();
+            }
+            if (_pendingRevealOnUp)
+            {
+                _pendingRevealOnUp = false;
+                HandleToggleReveal();
+            }
+        }
+
         private static void HandleToggleReveal()
         {
+            if (_preRevealFallbackTimer != null)
+            {
+                _preRevealFallbackTimer.Stop();
+            }
+            _pendingRevealOnUp = false;
+
+            int now = Environment.TickCount;
+            if (_lastToggleTick != 0 && unchecked((uint)(now - _lastToggleTick)) < 220)
+            {
+                return;
+            }
+            _lastToggleTick = now;
+
+            if (Interlocked.CompareExchange(ref _revealBusy, 1, 0) != 0)
+            {
+                return;
+            }
+
+            bool currentActive = _tempRevealActive;
+            ThreadPool.QueueUserWorkItem(delegate { ExecuteToggleRevealWorker(currentActive); });
+        }
+
+        private static void ExecuteToggleRevealWorker(bool wasTempRevealActive)
+        {
+            bool targetOn = false;
+            bool openResult = false;
+            try
+            {
+                RunOnDefaultDesktop(delegate
+                {
+                    if (_hChevron == IntPtr.Zero || !NativeMethods.IsWindow(_hChevron))
+                    {
+                        RefreshChevronHandle();
+                    }
+
+                    bool currentlyOpen = IsOverflowVisible();
+                    if (!wasTempRevealActive || !currentlyOpen)
+                    {
+                        targetOn = true;
+                        int startTick = Environment.TickCount;
+                        int restoredCount = 0;
+                        try
+                        {
+                            RestoreIconsInternal(null, out restoredCount);
+                        }
+                        catch (Exception ex)
+                        {
+                            WriteLog("Temp reveal restore error: " + ex.Message);
+                        }
+
+                        if (restoredCount > 0)
+                        {
+                            Thread.Sleep(35);
+                        }
+
+                        string method = "already-open";
+                        openResult = IsOverflowVisible();
+                        if (!openResult)
+                        {
+                            openResult = SetOverflowOpenSingleAttempt(true, out method);
+                        }
+
+                        int elapsed = unchecked((int)(uint)(Environment.TickCount - startTick));
+                        WriteLog(string.Format(
+                            "Temp reveal ON (restored={0}, overflowVisible={1}, method={2}, elapsed={3}ms)",
+                            restoredCount, openResult, method, elapsed));
+                    }
+                    else
+                    {
+                        targetOn = false;
+                        string unusedMethod;
+                        if (currentlyOpen)
+                        {
+                            SetOverflowOpenSingleAttempt(false, out unusedMethod);
+                        }
+                        try
+                        {
+                            HideOnce(false);
+                        }
+                        catch (Exception ex)
+                        {
+                            WriteLog("Temp reveal hide error: " + ex.Message);
+                        }
+                        WriteLog("Temp reveal OFF (manual toggle)");
+                    }
+                    return true;
+                });
+            }
+            catch (Exception ex)
+            {
+                WriteLog("Toggle reveal worker error: " + ex.Message);
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _revealBusy, 0);
+                HostMessageWindow host = _hostWindow;
+                if (host != null)
+                {
+                    try
+                    {
+                        NativeMethods.PostMessage(
+                            host.Handle,
+                            NativeMethods.WM_APP_REVEAL_DONE,
+                            targetOn ? (IntPtr)1 : IntPtr.Zero,
+                            openResult ? (IntPtr)1 : IntPtr.Zero);
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+        }
+
+        private static void HandleRevealDone(IntPtr wParam, IntPtr lParam)
+        {
+            if (wParam != IntPtr.Zero)
+            {
+                _tempRevealActive = true;
+                _revealStartedTick = Environment.TickCount;
+                _overflowClosedTick = 0;
+                _overflowWasVisible = (lParam != IntPtr.Zero);
+                if (_revealWatchTimer != null) _revealWatchTimer.Start();
+            }
+            else
+            {
+                _tempRevealActive = false;
+                _overflowWasVisible = false;
+                _overflowClosedTick = 0;
+                if (_revealWatchTimer != null) _revealWatchTimer.Stop();
+            }
+        }
+
+        private static bool IsOverflowVisible()
+        {
+            IntPtr hOver = NativeMethods.FindWindow("NotifyIconOverflowWindow", null);
+            return (hOver != IntPtr.Zero && NativeMethods.IsWindowVisible(hOver));
+        }
+
+        private static bool SetOverflowOpenSingleAttempt(bool wantOpen, out string method)
+        {
+            method = "none";
             if (_hChevron == IntPtr.Zero || !NativeMethods.IsWindow(_hChevron))
             {
                 RefreshChevronHandle();
             }
-
-            if (!_tempRevealActive)
+            if (_hChevron == IntPtr.Zero)
             {
-                _tempRevealActive = true;
-                _overflowWasVisible = false;
-                _overflowClosedTick = 0;
-                _revealStartedTick = Environment.TickCount;
-
-                int restoredCount = 0;
-                try
-                {
-                    RestoreIconsInternal(null, out restoredCount);
-                }
-                catch (Exception ex)
-                {
-                    WriteLog("Temp reveal restore error: " + ex.Message);
-                }
-
-                bool overflowVisible = EnsureOverflowState(true);
-                if (overflowVisible)
-                {
-                    _overflowWasVisible = true;
-                }
-
-                if (_revealWatchTimer != null) _revealWatchTimer.Start();
-                WriteLog(string.Format("Temp reveal ON (restored={0}, overflowVisible={1})", restoredCount, overflowVisible));
+                return IsOverflowVisible();
             }
-            else
+
+            if (ClickChevronViaSendInput(_hChevron))
             {
-                EnsureOverflowState(false);
-                EndTempReveal("manual toggle");
+                method = "SendInput";
+                int maxChecks = wantOpen ? 12 : 10; // up to 300ms / 250ms
+                for (int i = 0; i < maxChecks; i++)
+                {
+                    Thread.Sleep(25);
+                    if (IsOverflowVisible() == wantOpen)
+                    {
+                        return wantOpen;
+                    }
+                }
+                return IsOverflowVisible();
             }
+
+            method = "PostMessage";
+            ClickChevronViaMessage(_hChevron);
+            for (int i = 0; i < 10; i++)
+            {
+                Thread.Sleep(25);
+                if (IsOverflowVisible() == wantOpen)
+                {
+                    return wantOpen;
+                }
+            }
+            return IsOverflowVisible();
         }
 
         private static void HandleOpenSettings()
@@ -1414,40 +1844,43 @@ namespace HideTrayIcons
 
         private static void SaveRulesToFile(List<string> rules)
         {
-            List<string> headerComments = new List<string>();
-            if (File.Exists(TargetsPath))
+            lock (ConfigLock)
             {
-                string[] existing = File.ReadAllLines(TargetsPath, Encoding.UTF8);
-                for (int i = 0; i < existing.Length; i++)
+                List<string> headerComments = new List<string>();
+                if (File.Exists(TargetsPath))
                 {
-                    string t = existing[i].Trim();
-                    if (t.StartsWith("#", StringComparison.Ordinal))
+                    string[] existing = File.ReadAllLines(TargetsPath, Encoding.UTF8);
+                    for (int i = 0; i < existing.Length; i++)
                     {
-                        headerComments.Add(existing[i]);
-                    }
-                    else if (t.Length > 0)
-                    {
-                        break;
+                        string t = existing[i].Trim();
+                        if (t.StartsWith("#", StringComparison.Ordinal))
+                        {
+                            headerComments.Add(existing[i]);
+                        }
+                        else if (t.Length > 0)
+                        {
+                            break;
+                        }
                     }
                 }
-            }
 
-            if (headerComments.Count == 0)
-            {
-                headerComments.Add("# 每行一个要自动隐藏托盘图标的进程名（不含 .exe，不区分大小写）");
-                headerComments.Add("# 支持末尾通配符 *，例如 SomeApp* 匹配以 SomeApp 开头的进程");
-                headerComments.Add("# 可直接通过 Ctrl+中键点击“显示隐藏的图标”打开设置窗口管理");
-            }
+                if (headerComments.Count == 0)
+                {
+                    headerComments.Add("# 每行一个要自动隐藏托盘图标的进程名（不含 .exe，不区分大小写）");
+                    headerComments.Add("# 支持末尾通配符 *，例如 SomeApp* 匹配以 SomeApp 开头的进程");
+                    headerComments.Add("# 可直接通过 Ctrl+中键点击“显示隐藏的图标”打开设置窗口管理");
+                }
 
-            List<string> output = new List<string>(headerComments);
-            for (int i = 0; i < rules.Count; i++)
-            {
-                output.Add(rules[i]);
-            }
+                List<string> output = new List<string>(headerComments);
+                for (int i = 0; i < rules.Count; i++)
+                {
+                    output.Add(rules[i]);
+                }
 
-            File.WriteAllLines(TargetsPath, output.ToArray(), new UTF8Encoding(false));
-            _lastTargetsWriteUtc = File.GetLastWriteTimeUtc(TargetsPath);
-            _cachedPatterns = new List<string>(rules);
+                File.WriteAllLines(TargetsPath, output.ToArray(), new UTF8Encoding(false));
+                _lastTargetsWriteUtc = File.GetLastWriteTimeUtc(TargetsPath);
+                _cachedPatterns = new List<string>(rules);
+            }
         }
 
         public static List<TrayEntry> CollectTrayEntriesPublic(bool includeDetails)
@@ -1458,62 +1891,6 @@ namespace HideTrayIcons
         public static bool SetTrayHiddenPublic(TrayEntry entry, bool hide, out int win32Err)
         {
             return SetTrayHidden(entry, hide, out win32Err);
-        }
-
-        private static bool EnsureOverflowState(bool wantOpen)
-        {
-            IntPtr hOver = NativeMethods.FindWindow("NotifyIconOverflowWindow", null);
-            bool currentlyOpen = (hOver != IntPtr.Zero && NativeMethods.IsWindowVisible(hOver));
-            if (currentlyOpen == wantOpen)
-            {
-                return currentlyOpen;
-            }
-
-            if (_hChevron == IntPtr.Zero || !NativeMethods.IsWindow(_hChevron))
-            {
-                RefreshChevronHandle();
-            }
-            if (_hChevron == IntPtr.Zero)
-            {
-                return currentlyOpen;
-            }
-
-            if (wantOpen)
-            {
-                Thread.Sleep(40);
-            }
-
-            bool clicked = ClickChevronViaSendInput(_hChevron);
-            Thread.Sleep(150);
-
-            hOver = NativeMethods.FindWindow("NotifyIconOverflowWindow", null);
-            currentlyOpen = (hOver != IntPtr.Zero && NativeMethods.IsWindowVisible(hOver));
-
-            if (!clicked || currentlyOpen != wantOpen)
-            {
-                ClickChevronViaMessage(_hChevron);
-                Thread.Sleep(150);
-                hOver = NativeMethods.FindWindow("NotifyIconOverflowWindow", null);
-                currentlyOpen = (hOver != IntPtr.Zero && NativeMethods.IsWindowVisible(hOver));
-            }
-
-            if (currentlyOpen != wantOpen)
-            {
-                UIntPtr res;
-                NativeMethods.SendMessageTimeout(
-                    _hChevron,
-                    NativeMethods.BM_CLICK,
-                    IntPtr.Zero,
-                    IntPtr.Zero,
-                    NativeMethods.SMTO_ABORTIFHUNG,
-                    500,
-                    out res);
-                Thread.Sleep(120);
-                hOver = NativeMethods.FindWindow("NotifyIconOverflowWindow", null);
-                currentlyOpen = (hOver != IntPtr.Zero && NativeMethods.IsWindowVisible(hOver));
-            }
-
-            return currentlyOpen;
         }
 
         private static bool ClickChevronViaSendInput(IntPtr hChev)
@@ -1681,56 +2058,59 @@ namespace HideTrayIcons
 
         private static List<string> ReloadTargetsIfNeeded(bool logChange)
         {
-            try
+            lock (ConfigLock)
             {
-                if (!File.Exists(TargetsPath))
+                try
                 {
-                    if (_cachedPatterns.Count > 0)
+                    if (!File.Exists(TargetsPath))
                     {
-                        _cachedPatterns = new List<string>();
-                        _lastTargetsWriteUtc = DateTime.MinValue;
-                        if (logChange) WriteLog("targets.txt missing; cleared target patterns.");
+                        if (_cachedPatterns.Count > 0)
+                        {
+                            _cachedPatterns = new List<string>();
+                            _lastTargetsWriteUtc = DateTime.MinValue;
+                            if (logChange) WriteLog("targets.txt missing; cleared target patterns.");
+                        }
+                        return new List<string>(_cachedPatterns);
                     }
-                    return _cachedPatterns;
+
+                    DateTime mtime = File.GetLastWriteTimeUtc(TargetsPath);
+                    if (mtime != _lastTargetsWriteUtc)
+                    {
+                        string[] rawLines = File.ReadAllLines(TargetsPath, Encoding.UTF8);
+                        List<string> next = new List<string>();
+                        for (int i = 0; i < rawLines.Length; i++)
+                        {
+                            string line = rawLines[i].Trim();
+                            if (line.Length == 0 || line.StartsWith("#", StringComparison.Ordinal))
+                            {
+                                continue;
+                            }
+                            if (line.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                            {
+                                line = line.Substring(0, line.Length - 4);
+                            }
+                            if (line.Length > 0)
+                            {
+                                next.Add(line);
+                            }
+                        }
+
+                        bool firstLoad = (_lastTargetsWriteUtc == DateTime.MinValue);
+                        _lastTargetsWriteUtc = mtime;
+                        _cachedPatterns = next;
+                        if (logChange && !firstLoad)
+                        {
+                            WriteLog("Reloaded targets.txt: " + FormatPatterns(_cachedPatterns));
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    WriteLog("Failed to read targets.txt: " + ex.Message);
                 }
 
-                DateTime mtime = File.GetLastWriteTimeUtc(TargetsPath);
-                if (mtime != _lastTargetsWriteUtc)
-                {
-                    string[] rawLines = File.ReadAllLines(TargetsPath, Encoding.UTF8);
-                    List<string> next = new List<string>();
-                    for (int i = 0; i < rawLines.Length; i++)
-                    {
-                        string line = rawLines[i].Trim();
-                        if (line.Length == 0 || line.StartsWith("#", StringComparison.Ordinal))
-                        {
-                            continue;
-                        }
-                        if (line.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
-                        {
-                            line = line.Substring(0, line.Length - 4);
-                        }
-                        if (line.Length > 0)
-                        {
-                            next.Add(line);
-                        }
-                    }
-
-                    bool firstLoad = (_lastTargetsWriteUtc == DateTime.MinValue);
-                    _lastTargetsWriteUtc = mtime;
-                    _cachedPatterns = next;
-                    if (logChange && !firstLoad)
-                    {
-                        WriteLog("Reloaded targets.txt: " + FormatPatterns(_cachedPatterns));
-                    }
-                }
+                return new List<string>(_cachedPatterns);
             }
-            catch (Exception ex)
-            {
-                WriteLog("Failed to read targets.txt: " + ex.Message);
-            }
-
-            return _cachedPatterns;
         }
 
         private static string FormatPatterns(List<string> patterns)
